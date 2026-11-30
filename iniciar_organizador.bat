@@ -12,7 +12,7 @@ python "%~dp0organizador_documental.py" %*
 if not errorlevel 1 goto fim
 echo.
 echo Não foi possível iniciar. Requer Python 3.10 ou superior com Tcl/Tk.
-echo Confira a mensagem acima e consulte LEIA_PRIMEIRO.txt.
+echo Confira a mensagem acima e consulte README.md.
 pause
 endlocal
 exit /b 1

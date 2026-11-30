@@ -1,4 +1,4 @@
-"""Organizador Documental Mattos 2.1 — Windows x64, PDF e OCR local."""
+"""Organizador Documental Mattos 2.2 — catálogo local, leitura retomável e operações seguras."""
 from __future__ import annotations
 
 import argparse
@@ -15,6 +15,9 @@ from tkinter.scrolledtext import ScrolledText
 
 import mattos_core as core
 import mattos_extract as extractor
+from odm.storage import Store, Rows, PAGE_SIZE
+from odm.indexer import Indexer
+from odm.worker import CancelToken, Cancelled
 
 
 class App:
@@ -25,6 +28,12 @@ class App:
         self.journal = core.Journal(self.data_dir / "historico")
         self.catalog = core.Catalog()
         self.report = {"rows": [], "errors": [], "hashes": False}
+        self.index_store = Store(self.data_dir / "catalogo.sqlite3")
+        self.indexer = Indexer(self.index_store)
+        self.report_scope_ids = []
+        self.page_after, self.page_history, self.display_rows = 0, [], []
+        self.progress_messages = queue.Queue(maxsize=1)
+        self.cancel_token = None
         self.results, self.pending, self.plan, self.history_map = [], {}, None, {}
         self.busy, self.messages, self.buttons = False, queue.Queue(), []
         self.config_path = self.data_dir / "escopos.json"
@@ -41,13 +50,13 @@ class App:
             self.catalog = core.Catalog((core.Scope(**s) for s in json.loads(self.config_path.read_text(encoding="utf-8"))), validate=False)
         if self.pending_path.exists():
             self.pending = json.loads(self.pending_path.read_text(encoding="utf-8"))
-        window.title("Organizador Documental Mattos 2.1" + (" — DEMONSTRAÇÃO FICTÍCIA" if demo else ""))
+        window.title("Organizador Documental Mattos 2.2" + (" — DEMONSTRAÇÃO FICTÍCIA" if demo else ""))
         window.geometry("1240x850")
         window.minsize(980, 700)
         window.protocol("WM_DELETE_WINDOW", self.close)
         outer = ttk.Frame(window, padding=12)
         outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text="ASSESSORIA MATTOS  /  Organizador Documental 2.1",
+        ttk.Label(outer, text="ASSESSORIA MATTOS  /  Organizador Documental 2.2",
                   font=("Segoe UI", 18, "bold")).pack(anchor="w")
         ttk.Label(outer, text="Inventário • busca • operações em lote • auditoria • desfazer  |  Funcionamento local").pack(anchor="w", pady=(4, 10))
         self.notebook = ttk.Notebook(outer)
@@ -65,6 +74,8 @@ class App:
         ttk.Label(outer, textvariable=self.status, wraplength=1170, padding=(0, 8)).pack(fill="x")
         self.progress = ttk.Progressbar(outer, mode="indeterminate")
         self.progress.pack(fill="x")
+        self.cancel_button = ttk.Button(outer, text="Pausar leitura", command=self.pause_reading, state="disabled")
+        self.cancel_button.pack(anchor="e")
         self.render_scopes()
         self.render_pending()
         self.refresh_history()
@@ -73,6 +84,8 @@ class App:
             self.status.set("DEMONSTRAÇÃO: somente os clientes fictícios criados nesta sessão. Nenhuma pasta real foi cadastrada.")
         self.poll_id = self.window.after(100, self.poll)
         self.window.bind("<Destroy>", self.on_destroy, add="+")
+        if self.index_store.path.exists() and self.catalog.scopes:
+            self.show_index({"status": "saved"}, list(self.catalog.scopes))
 
     def button(self, parent, label, action, **pack):
         button = ttk.Button(parent, text=label, command=lambda: self.safe(action))
@@ -108,10 +121,13 @@ class App:
         self.status.set("Operação bloqueada ou interrompida. Confira os detalhes.")
         messagebox.showerror("Organizador Documental Mattos", str(e), parent=self.window)
 
-    def run(self, fn, done):
+    def run(self, fn, done, cancel_token=None):
         self.busy = True
+        self.cancel_token = cancel_token
+        self.cancel_button.configure(state="normal" if cancel_token else "disabled")
         for button in self.buttons:
             button.configure(state="disabled")
+        self.progress.configure(mode="indeterminate")
         self.progress.start(12)
         self.status.set("Processando… Aguarde a conclusão. O tempo depende dos arquivos e da sincronização.")
         def worker():
@@ -123,21 +139,54 @@ class App:
 
     def poll(self):
         try:
+            info = self.progress_messages.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            if info.get("total") is not None:
+                self.progress.stop()
+                self.progress.configure(mode="determinate", maximum=max(1, info["total"]), value=info["processed"])
+                eta = f" Estimativa: {info['eta']:.0f} s." if info.get("eta") is not None else ""
+                self.status.set(f"{info['stage']}: {info['processed']:,} de {info['total']:,}; {info['rate']:.0f} itens/s." + eta)
+            else:
+                self.status.set(f"{info['stage']}: {info['processed']:,} itens; {info['rate']:.0f} itens/s. "
+                                "O total será conhecido ao concluir a enumeração. Você pode pausar a leitura.")
+        try:
             done, value, error = self.messages.get_nowait()
         except queue.Empty:
             pass
         else:
             self.busy = False
             self.progress.stop()
+            self.cancel_button.configure(state="disabled")
+            self.cancel_token = None
             for button in self.buttons:
                 button.configure(state="normal")
-            if error:
+            if isinstance(error, Cancelled):
+                self.status.set("Leitura pausada. Resultados incompletos de duplicidade foram descartados; os documentos permanecem intactos.")
+            elif error:
                 self.invalidate()
                 self.refresh_history()
                 self.error(error)
             else:
                 self.safe(lambda: done(value))
         self.poll_id = self.window.after(100, self.poll)
+
+    def pause_reading(self):
+        if self.cancel_token:
+            self.cancel_token.cancel()
+            self.cancel_button.configure(state="disabled")
+            self.status.set("Pausa solicitada. Aguardando a leitura atual; o progresso confirmado será preservado.")
+
+    def reading_progress(self, info):
+        try:
+            self.progress_messages.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            self.progress_messages.put_nowait(info)
+        except queue.Full:
+            pass
 
     def on_destroy(self, event):
         if event.widget == self.window and getattr(self, "poll_id", None):
@@ -224,7 +273,9 @@ class App:
         bar.pack(fill="x")
         self.button(bar, "Inventariar selecionados/todos", self.scan)
         self.hashes = tk.BooleanVar(value=False)
-        ttk.Checkbutton(bar, text="Calcular SHA-256 (lê todos os arquivos)", variable=self.hashes).pack(side="left", padx=8)
+        ttk.Checkbutton(bar, text="Calcular SHA-256", variable=self.hashes).pack(side="left", padx=8)
+        self.hash_mode = tk.StringVar(value="Seletivo")
+        ttk.Combobox(bar, textvariable=self.hash_mode, values=("Seletivo", "Completo"), state="readonly", width=10).pack(side="left")
         self.button(bar, "Exportar inventário…", self.export_inventory)
         searchbar = ttk.Frame(self.inventory_tab)
         searchbar.pack(fill="x", pady=6)
@@ -253,34 +304,86 @@ class App:
         self.button(bar, "Mover selecionados…", self.move_selected)
         self.button(bar, "Renomear por regra…", self.rename_selected)
         self.button(bar, "Exportar resultados…", lambda: self.export_rows(self.results))
+        pager = ttk.Frame(self.inventory_tab)
+        pager.pack(fill="x")
+        self.button(pager, "Confirmar duplicatas", self.find_duplicates)
+        self.button(pager, "Página anterior", self.previous_page)
+        self.button(pager, "Próxima página", self.next_page)
+        self.page_label = tk.StringVar(value="Até 500 itens por página.")
+        ttk.Label(pager, textvariable=self.page_label).pack(side="left", padx=8)
         ttk.Label(self.inventory_tab, text="Conteúdo: PDF, DOCX, ODT e texto. Para digitalizações/imagens, marque Usar OCR. Limites e falhas geram avisos; OCR exige conferir o original.", wraplength=1110).pack(anchor="w", pady=6)
+        ttk.Label(self.inventory_tab, text="Avisos de nomes e A.C.D usam uma amostra de até 500 itens. Confirmar duplicatas verifica todos os candidatos do escopo. Consulte a cobertura antes de concluir uma revisão.", wraplength=1110).pack(anchor="w")
 
     def scan(self):
-        ids, hashes = self.selected_scopes(), self.hashes.get()
+        ids = self.selected_scopes()
+        mode = ("all" if self.hash_mode.get() == "Completo" else "selective") if self.hashes.get() else "none"
         self.invalidate()
-        self.run(lambda: core.inventory(self.catalog, ids, hashes), self.show_report)
+        token = CancelToken()
+        self.run(lambda: self.indexer.scan(self.catalog, ids, mode, cancel=token, progress=self.reading_progress),
+                 lambda result: self.show_index(result, ids), cancel_token=token)
+
+    def show_index(self, result, ids):
+        self.report_scope_ids = list(ids)
+        errors = self.index_store.errors(ids)
+        self.show_report({"version": core.VERSION, "created": core.now(), "rows": self.index_store.rows(ids),
+                          "errors": errors, "hashes": False, "index_status": result["status"]})
+        states = {"complete": "Inventário concluído", "paused": "Leitura pausada; Inventariar retoma o trabalho",
+                  "partial": "Inventário parcial; dados anteriores foram preservados", "saved": "Catálogo salvo reaberto"}
+        self.status.set(states.get(result["status"], result["status"]) +
+                        ". O catálogo reflete a última leitura. Atualize-o após mudanças externas.")
 
     def show_report(self, report):
         self.report, self.results = report, report["rows"]
         self.render_results()
-        self.merge_pending(core.diagnose(report))
+        if isinstance(report["rows"], Rows):
+            sample = report["rows"][:PAGE_SIZE]
+            self.merge_pending(core.diagnose({"rows": sample, "errors": report["errors"]}))
+        else:
+            self.merge_pending(core.diagnose(report))
         self.notebook.select(self.inventory_tab)
         self.status.set(f"{len(report['rows'])} itens inventariados; {len(report['errors'])} falhas de acesso. "
                         f"Hashes {'calculados' if report.get('hashes') else 'não solicitados'}. Consulte a central de pendências.")
 
-    def render_results(self):
+    def render_results(self, reset=True):
+        if reset:
+            self.page_after, self.page_history = 0, []
+        results, after = self.results, self.page_after
+        if isinstance(results, Rows):
+            self.run(lambda: (results.page(after=after, limit=PAGE_SIZE + 1), len(results)), self.render_page)
+        else:
+            self.render_page((results[after:after + PAGE_SIZE + 1], len(results)))
+
+    def render_page(self, value):
+        page, count = value
+        self.display_rows, self.has_next = page[:PAGE_SIZE], len(page) > PAGE_SIZE
         self.inventory_tree.delete(*self.inventory_tree.get_children())
-        for i, row in enumerate(self.results):
+        for i, row in enumerate(self.display_rows):
             self.inventory_tree.insert("", "end", iid=str(i), values=(row["client"] + " / " + row["sector"], row["name"], "Pasta" if row["type"] == "dir" else "Arquivo", row["size"], row["path"]))
+        self.page_label.set(f"Página {len(self.page_history) + 1} • {len(self.display_rows)} exibidos • {count:,} resultados")
+
+    def next_page(self):
+        if getattr(self, "has_next", False) and self.display_rows:
+            self.page_history.append(self.page_after)
+            self.page_after = self.display_rows[-1]["entry_id"] if isinstance(self.results, Rows) else self.page_after + PAGE_SIZE
+            self.render_results(reset=False)
+
+    def previous_page(self):
+        if self.page_history:
+            self.page_after = self.page_history.pop()
+            self.render_results(reset=False)
 
     def selections(self):
-        rows = [self.results[int(i)] for i in self.inventory_tree.selection()]
+        rows = [self.display_rows[int(i)] for i in self.inventory_tree.selection()]
         if not rows:
             core.fail("Selecione um ou mais itens no inventário.")
         return rows
 
     def find(self):
         field = {"Caminho": "path", "Nome": "name", "Caminho relativo": "relative", "Cliente": "client", "Setor": "sector"}[self.field.get()]
+        if not self.content.get() and isinstance(self.report["rows"], Rows):
+            self.results = self.index_store.rows(self.report_scope_ids, self.query.get(), field, self.extension.get())
+            self.render_results()
+            return
         args = (self.report, self.query.get(), field, self.extension.get(), self.content.get())
         def done(result):
             self.results, errors = result
@@ -288,7 +391,20 @@ class App:
             self.merge_pending([{"category": "Busca de conteúdo", "scope": "", **e} for e in errors])
             self.status.set(f"Busca: {len(self.results)} resultados; {len(errors)} avisos de leitura/OCR. Detalhes mostra trechos e páginas; veja pendências.")
         use_ocr, options = self.use_ocr.get(), dict(self.content_options)
-        self.run(lambda: core.search(*args, ocr=use_ocr, extraction_options=options), done)
+        token = CancelToken()
+        self.run(lambda: core.search(*args, ocr=use_ocr, extraction_options=options, limit=1000, cancel=token), done,
+                 cancel_token=token)
+
+    def find_duplicates(self):
+        ids = self.report_scope_ids or self.selected_scopes()
+        token = CancelToken()
+        def done(result):
+            self.results = self.index_store.rows(ids, duplicates=True)
+            self.render_results()
+            self.status.set(f"{result['groups']} grupos confirmados byte a byte no mesmo escopo. "
+                            "Nenhum documento foi alterado. A confirmação vale para o momento da leitura.")
+        self.run(lambda: self.indexer.verify_duplicates(self.catalog, ids, cancel=token, progress=self.reading_progress),
+                 done, cancel_token=token)
 
     def configure_content(self):
         dialog = tk.Toplevel(self.window)
@@ -339,6 +455,8 @@ class App:
         return dialog
 
     def copy_tree(self):
+        if len(self.report["rows"]) > 10000:
+            core.fail("Para acervos acima de 10.000 itens, exporte o inventário em fluxo. A árvore textual não é carregada inteira na interface.")
         sid = self.choose_scope("Copiar árvore de um escopo inventariado")
         if not sid:
             return
@@ -634,21 +752,30 @@ class App:
     def save_path(self, name, extension):
         folder = self.data_dir / "relatorios"
         folder.mkdir(parents=True, exist_ok=True)
-        return filedialog.asksaveasfilename(parent=self.window, initialdir=str(folder), initialfile=name,
-                                           defaultextension=extension, filetypes=[(extension, "*" + extension)])
+        path = filedialog.asksaveasfilename(parent=self.window, initialdir=str(folder), initialfile=name,
+                                          defaultextension=extension, filetypes=[(extension, "*" + extension)])
+        if path and any(core.beneath(path, s.root) for s in self.catalog.scopes.values()):
+            core.fail("Salve o relatório fora das pastas de documentos cadastradas.")
+        if path and (any(core.pathkey(path) == core.pathkey(p) for p in
+                         (self.config_path, self.pending_path, self.content_options_path, self.index_store.path)) or
+                     core.beneath(path, self.journal.folder)):
+            core.fail("O relatório não pode substituir cadastro, configurações ou histórico.")
+        return path
 
     def export_rows(self, rows):
-        rows = list(rows)
         path = self.save_path("relatorio.csv", ".csv")
         if path:
-            core.export_rows(path, rows)
-            self.status.set("Relatório CSV exportado com caminhos completos.")
+            self.run(lambda: core.export_rows(path, rows),
+                     lambda _: self.status.set("Relatório CSV exportado em fluxo com caminhos completos."))
 
     def export_inventory(self):
         path = self.save_path("inventario.json", ".json")
         if path:
-            core.save_json(path, self.report)
-            self.status.set("Inventário JSON exportado para comparação posterior.")
+            if isinstance(self.report["rows"], Rows):
+                self.run(lambda: self.index_store.export_json(path, self.report_scope_ids),
+                         lambda _: self.status.set("Inventário JSON exportado em fluxo para comparação posterior."))
+            else:
+                core.save_json(path, self.report)
 
     def compare_inventory(self):
         paths = []

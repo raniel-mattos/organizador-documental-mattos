@@ -96,6 +96,7 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(len(app.report["errors"]), 1)
         self.assertTrue(app.pending)
 
+    @unittest.skipUnless(__import__('mattos_extract').find_tesseract(), "OCR real requer Tesseract instalado.")
     def test_ocr_search_callback_returns_content_excerpt(self):
         app = self.make_app()
         source = Path(__file__).resolve().parent / "fixtures_conteudo/digitalizado_ficticio.pdf"
@@ -113,6 +114,46 @@ class InterfaceTests(unittest.TestCase):
         self.assertIn("OCR", row["content_method"])
         self.assertIn("12345678000100", row["content_excerpt"])
         self.assertEqual(c.file_identity(target), before)
+
+    def test_paginated_inventory_selection_and_search(self):
+        app = self.make_app()
+        root = app.catalog.get("alfa").root
+        for n in range(620):
+            (root / f"Paginado_{n:04}.txt").write_bytes(b"ficticio")
+        app.scan()
+        self.wait(app)
+        self.assertEqual(len(app.inventory_tree.get_children()), 500)
+        app.next_page()
+        self.wait(app)
+        self.assertGreater(len(app.display_rows), 100)
+        app.inventory_tree.selection_set("0")
+        self.assertEqual(app.selections()[0], app.display_rows[0])
+        app.previous_page()
+        self.wait(app)
+        self.assertEqual(len(app.inventory_tree.get_children()), 500)
+        app.query.set("Paginado_0619")
+        app.field.set("Nome")
+        app.find()
+        self.wait(app)
+        self.assertEqual(len(app.display_rows), 1)
+
+    def test_catalog_reopens_without_scanning_documents(self):
+        app = self.make_app()
+        app.scan()
+        self.wait(app)
+        self.window.after_cancel(app.poll_id)
+        for child in self.window.winfo_children():
+            child.destroy()
+        import os
+        original = os.scandir
+        def forbid_documents(path):
+            if c.beneath(path, self.base / "demo"):
+                raise AssertionError("Não deve acessar acervo ao reabrir")
+            return original(path)
+        with patch("odm.connectors.os.scandir", side_effect=forbid_documents):
+            reopened = App(self.window, self.base / "estado")
+            self.wait(reopened)
+        self.assertEqual(len(reopened.display_rows), len(app.report["rows"]))
 
 
 if __name__ == "__main__":

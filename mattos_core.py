@@ -18,12 +18,13 @@ from contextlib import contextmanager, ExitStack
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from itertools import chain, islice
 
 import legado_v11 as legacy
 
 SafetyError = legacy.SafetyError
 fail = legacy.fail
-VERSION = "2.1.0"
+VERSION = "2.2.0a1"
 ACD = "00 - A.C.D"
 STRUCTURE = [ACD, "01 - ALVARÁS", "02 - CONTRATOS E ALTERAÇÕES",
              "03 - CND/ESTADUAL", "03 - CND/FEDERAL", "03 - CND/FGTS",
@@ -91,6 +92,15 @@ def check_chain(path):
     for p in (path, *path.parents):
         if os.path.lexists(p) and link_blocked(p):
             fail(f"Link, junção ou redirecionamento bloqueado: {full(p)}")
+
+
+def check_protected(path):
+    """Bloqueia escrita em pastas de sistema e na própria instalação do aplicativo."""
+    roots = [Path(__file__).resolve().parent]
+    roots.extend(native(os.environ[key]) for key in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)")
+                 if os.environ.get(key))
+    if any(beneath(path, root) for root in roots):
+        fail("Operação bloqueada em uma pasta protegida de sistema ou da instalação do ODM.")
 
 
 def relative(value):
@@ -254,10 +264,19 @@ def inventory(catalog, scope_ids=None, hashes=False):
 
 
 def search(report, query="", field="path", extension="", content=False, max_bytes=4 * 1024 * 1024,
-           ocr=False, extraction_options=None):
+           ocr=False, extraction_options=None, limit=None, cancel=None):
     import mattos_extract as extractor
     result, errors = [], []
     for row in report["rows"]:
+        if cancel and cancel.event.is_set():
+            errors.append({"path": "", "error": "Busca pausada pelo usuário; cobertura parcial."})
+            break
+        if limit is not None and len(result) >= limit:
+            errors.append({"path": "", "error": f"Prévia limitada a {limit} resultados; refine a busca para continuar. Cobertura parcial."})
+            break
+        if limit is not None and len(errors) >= limit:
+            errors.append({"path": "", "error": "Busca interrompida por excesso de avisos; refine os escopos. Cobertura parcial."})
+            break
         if extension and row["extension"] != ("." + extension.lstrip(".")).lower():
             continue
         if not content:
@@ -434,6 +453,7 @@ def simulate(catalog, requests):
         op = {"kind": kind, "scope": sid, "target_scope": tid}
         if kind in {"move", "rmdir"}:
             src, rel = catalog.path(sid, request.get("source"))
+            check_protected(src)
             if pathkey(src) in used_sources:
                 fail(f"Origem repetida: {full(src)}")
             used_sources.add(pathkey(src))
@@ -443,6 +463,7 @@ def simulate(catalog, requests):
             op.update(source=rel, before=identity)
         if kind in {"move", "mkdir"}:
             dst, rel = catalog.path(tid, request.get("destination"))
+            check_protected(dst)
             op["destination"] = rel
             if kind == "move":
                 if pathkey(src) == pathkey(dst):
@@ -857,15 +878,31 @@ def undo(catalog, journal, record_path, expected_digest):
 
 
 def export_rows(path, rows):
-    rows = list(rows)
-    fields = list(dict.fromkeys(k for r in rows for k in r)) or ["resultado"]
-    with native(path).open("w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(f, fields, delimiter=";")
-        writer.writeheader()
-        # Impede fórmulas ao abrir nomes controlados por terceiros no Excel.
-        for row in rows:
-            writer.writerow({k: ("'" + v if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@")) else v)
-                             for k, v in row.items()})
+    iterator = iter(rows)
+    sample = list(islice(iterator, 500))
+    fields = list(dict.fromkeys(k for r in sample for k in r)) or ["resultado"]
+    fields.append("outros_campos")
+    path = native(path)
+    check_chain(path)
+    temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        with temporary.open("x", encoding="utf-8-sig", newline="") as f:
+            writer = csv.DictWriter(f, fields, delimiter=";")
+            writer.writeheader()
+            for row in chain(sample, iterator):
+                extras = {k: v for k, v in row.items() if k not in fields}
+                value = {k: v for k, v in row.items() if k in fields}
+                if extras:
+                    value["outros_campos"] = json.dumps(extras, ensure_ascii=False)
+                # Impede fórmulas, inclusive após espaços, ao abrir no Excel.
+                writer.writerow({k: ("'" + v if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@")) else v)
+                                 for k, v in value.items()})
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
 
 
 def save_json(path, value):

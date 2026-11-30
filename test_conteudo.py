@@ -36,6 +36,7 @@ class ContentTests(unittest.TestCase):
         self.assertTrue(result["warnings"])
         self.assertFalse(result["units"][0]["text"].strip())
 
+    @unittest.skipUnless(e.find_tesseract(), "OCR real requer Tesseract instalado; demais testes continuam ativos.")
     def test_real_portuguese_ocr_image(self):
         self.assertTrue(e.find_tesseract(), "Tesseract necessário para validar OCR real")
         path = FIXTURES / "imagem_ficticia.png"
@@ -46,6 +47,7 @@ class ContentTests(unittest.TestCase):
         self.assertGreater(result["units"][0]["confidence"], 70)
         self.assertEqual(c.file_identity(path), before)
 
+    @unittest.skipUnless(e.find_tesseract(), "OCR real requer Tesseract instalado; demais testes continuam ativos.")
     def test_real_ocr_scanned_pdf_and_mixed_pdf(self):
         for name in ("digitalizado_ficticio.pdf", "misto_ficticio.pdf"):
             with self.subTest(name=name):
