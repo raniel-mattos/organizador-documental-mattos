@@ -2,6 +2,8 @@
 import json
 import tempfile
 import time
+import gc
+import threading
 import tkinter as tk
 import unittest
 from pathlib import Path
@@ -154,6 +156,32 @@ class InterfaceTests(unittest.TestCase):
             reopened = App(self.window, self.base / "estado")
             self.wait(reopened)
         self.assertEqual(len(reopened.display_rows), len(app.report["rows"]))
+
+    def test_worker_collection_and_finalization_stay_on_ui_thread(self):
+        app = self.make_app()
+        main_thread = threading.get_ident()
+        collections, observations = [], []
+        def gc_callback(phase, info):
+            if phase == "stop":
+                collections.append(threading.get_ident())
+        gc.callbacks.append(gc_callback)
+        self.addCleanup(lambda: gc.callbacks.remove(gc_callback))
+        initially_enabled = gc.isenabled()
+        def work():
+            observations.append(gc.isenabled())
+            for _ in range(3000):
+                cycle = []
+                cycle.append(cycle)
+            return "concluído"
+        def done(value):
+            observations.append(not app.worker_thread.is_alive())
+            observations.append(threading.get_ident() == main_thread)
+        app.run(work, done)
+        self.wait(app)
+        self.assertEqual(observations, [False, True, True])
+        self.assertTrue(collections)
+        self.assertEqual(set(collections), {main_thread})
+        self.assertEqual(gc.isenabled(), initially_enabled)
 
 
 if __name__ == "__main__":

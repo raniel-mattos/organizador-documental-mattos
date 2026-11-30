@@ -35,3 +35,11 @@
 **Decisão:** criar repositório público independente da importação privada. Publicar somente uma lista revisada de código, fixtures fictícias, dependências e documentação em PT-BR. Preservar avisos de terceiros no idioma original por integridade jurídica/técnica. O código próprio não recebe uma licença de terceiros por suposição.
 
 **Motivo:** autorização para publicar o software não torna públicos documentos de clientes, relatórios internos ou caminhos pessoais. A criação pública foi autorizada pelo usuário em 30/11/2026; não autoriza implantar o aplicativo em produção.
+
+## ADR-007 — Compatibilidade de URI e ciclo de vida Tcl
+
+**Evidência:** a CI no Python 3.10 recusou a autoridade `%3F` gerada a partir do prefixo estendido Win32. O pacote extraído também expôs uma finalização intermitente de objetos Tcl na thread errada.
+
+**Decisão:** formar URIs SQLite a partir do caminho absoluto legível, preservando caminhos Win32 estendidos para as operações de arquivo. Na UI, aguardar a saída do worker antes de concluir o callback; controlar a coleta cíclica enquanto há workers e realizá-la periodicamente na thread principal. A contagem de referências continua liberando os registros comuns; a coleta cíclica não fica suspensa indefinidamente.
+
+**Validação:** matriz Python 3.10/3.14, teste explícito de coleta/finalização na thread principal e nova extração do pacote. Fontes: [URIs SQLite](https://www.sqlite.org/uri.html), [modelo de threads do Tkinter](https://docs.python.org/3/library/tkinter.html#threading-model) e [controle de coleta Python](https://docs.python.org/3/library/gc.html).

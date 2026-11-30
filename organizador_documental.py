@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import queue
@@ -18,6 +19,26 @@ import mattos_extract as extractor
 from odm.storage import Store, Rows, PAGE_SIZE
 from odm.indexer import Indexer
 from odm.worker import CancelToken, Cancelled
+
+_gc_workers, _gc_restore = 0, False
+
+
+def hold_gui_gc():
+    """Objetos Tcl de janelas anteriores só podem ser finalizados na thread da UI."""
+    global _gc_workers, _gc_restore
+    if _gc_workers == 0:
+        _gc_restore = gc.isenabled()
+        gc.collect()
+        gc.disable()
+    _gc_workers += 1
+
+
+def release_gui_gc():
+    global _gc_workers
+    _gc_workers -= 1
+    if _gc_workers == 0 and _gc_restore:
+        gc.enable()
+    gc.collect()
 
 
 class App:
@@ -130,14 +151,28 @@ class App:
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
         self.status.set("Processando… Aguarde a conclusão. O tempo depende dos arquivos e da sincronização.")
+        hold_gui_gc()
+        messages = self.messages
         def worker():
             try:
-                self.messages.put((done, fn(), None))
+                messages.put((done, fn(), None))
             except Exception as e:
-                self.messages.put((done, None, e))
-        threading.Thread(target=worker, daemon=False).start()
+                messages.put((done, None, e))
+        self.worker_thread = threading.Thread(target=worker, daemon=False)
+        try:
+            self.worker_thread.start()
+        except BaseException:
+            release_gui_gc()
+            self.busy = False
+            raise
 
     def poll(self):
+        # A coleta explícita é feita aqui, na thread dona do Tcl. Objetos sem
+        # ciclos continuam sendo liberados por contagem de referências no worker.
+        if self.busy:
+            self.gc_ticks = getattr(self, "gc_ticks", 0) + 1
+            if self.gc_ticks % 10 == 0:
+                gc.collect()
         try:
             info = self.progress_messages.get_nowait()
         except queue.Empty:
@@ -156,6 +191,10 @@ class App:
         except queue.Empty:
             pass
         else:
+            # A mensagem é a última ação do worker. Esperar seu retorno impede
+            # destruir uma janela enquanto callbacks ainda estão sendo liberados.
+            self.worker_thread.join()
+            release_gui_gc()
             self.busy = False
             self.progress.stop()
             self.cancel_button.configure(state="disabled")

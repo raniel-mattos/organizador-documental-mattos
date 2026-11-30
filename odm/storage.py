@@ -68,7 +68,9 @@ class Store:
 
     @contextmanager
     def connect(self, readonly=False):
-        uri = self.path.as_uri() + ("?mode=ro" if readonly else "?mode=rw")
+        # O prefixo Win32 \\?\ não é uma autoridade URI. Algumas versões de
+        # SQLite recusam file://%3F/...; a URI usa o caminho legível absoluto.
+        uri = Path(c.full(self.path)).as_uri() + ("?mode=ro" if readonly else "?mode=rw")
         db = sqlite3.connect(uri, uri=True, timeout=5)
         db.row_factory = sqlite3.Row
         db.create_function("odm_casefold", 1, lambda s: str(s or "").casefold(), deterministic=True)
