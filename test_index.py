@@ -3,6 +3,9 @@ import hashlib
 import json
 import os
 import tempfile
+import subprocess
+import sys
+import shutil
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -16,7 +19,14 @@ from odm.worker import CancelToken
 class IndexTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="ODM_INDICE_FIXTURE_")
-        self.addCleanup(self.temp.cleanup)
+        def cleanup():
+            target = c.native(self.temp.name)
+            if target.parent != c.native(tempfile.gettempdir()) or not target.name.startswith("ODM_INDICE_FIXTURE_"):
+                raise AssertionError("Limpeza fora da fixture bloqueada.")
+            if target.exists():
+                shutil.rmtree(target)
+            self.temp.cleanup()
+        self.addCleanup(cleanup)
         self.base = Path(self.temp.name)
         self.root = self.base / "cliente_ficticio"
         self.root.mkdir()
@@ -218,6 +228,50 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(len(rows), 1200)
         self.assertEqual(rows[0]["nome"], "' =1+1")
         self.assertIn("preservada", rows[1100]["outros_campos"])
+
+    def test_abrupt_process_exit_releases_lock_and_resumes_committed_batches(self):
+        for n in range(70):
+            self.put(f"{n:03}.txt", str(n).encode())
+        program = """
+import json,os,sys
+import mattos_core as c
+from odm.storage import Store
+from odm.indexer import Indexer
+catalog=c.Catalog([c.Scope(**json.loads(sys.argv[1]))])
+def crash(info):
+    if info['processed']>=17: os._exit(73)
+Indexer(Store(sys.argv[2]),batch_size=17).scan(catalog,progress=crash)
+"""
+        result = subprocess.run([sys.executable, "-c", program,
+            json.dumps(self.catalog.data()[0]), str(self.store.path)],
+            cwd=Path(c.__file__).parent, capture_output=True)
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertEqual(self.indexer.scan(self.catalog)["status"], "complete")
+        self.assertEqual(len(self.store.rows()), 70)
+        self.assertTrue(all((self.root / f"{n:03}.txt").read_bytes() == str(n).encode() for n in range(70)))
+
+    @unittest.skipUnless(os.name == "nt", "Junções exercitadas no Windows.")
+    def test_junction_is_reported_and_never_traversed(self):
+        external = self.base / "externo_ficticio"
+        external.mkdir()
+        (external / "fora.txt").write_bytes(b"nao percorrer")
+        link = self.root / "atalho"
+        result = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(external)], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self.indexer.scan(self.catalog)
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(len(self.store.rows()), 0)
+        self.assertTrue(any("atalho" in error["path"] for error in self.store.errors()))
+
+    def test_long_path_unicode_is_indexed_and_hashed(self):
+        path = c.native(self.root).joinpath(*(["Pasta ação " + "x" * 45] * 6), "Documento [#];.txt")
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"caminho ficticio longo")
+        self.assertGreater(len(c.full(path)), 400)
+        result = self.indexer.scan(self.catalog, hash_mode="all")
+        self.assertEqual(result["status"], "complete")
+        row = next(r for r in self.store.rows() if r["type"] == "file")
+        self.assertEqual(row["sha256"], hashlib.sha256(b"caminho ficticio longo").hexdigest())
 
 
 if __name__ == "__main__":
