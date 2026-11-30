@@ -1,0 +1,14 @@
+[
+  {
+    "kind": "move",
+    "scope": "alfa",
+    "source": "00 - A.C.D/CNPJ.txt",
+    "destination": "04 - DOCUMENTOS EMPRESARIAIS/CNPJ.txt"
+  },
+  {
+    "kind": "move",
+    "scope": "alfa",
+    "source": "00 - A.C.D/SEDUR",
+    "destination": "01 - ALVARÁS/SEDUR"
+  }
+]
