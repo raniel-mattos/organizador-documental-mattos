@@ -1,5 +1,7 @@
 # Organizador Documental Mattos
 
+[![Testes do ODM](https://github.com/raniel-mattos/organizador-documental-mattos/actions/workflows/testes.yml/badge.svg?branch=principal)](https://github.com/raniel-mattos/organizador-documental-mattos/actions/workflows/testes.yml)
+
 Organize documentos por cliente e setor, confira cada alteração antes de executá-la e mantenha um histórico para desfazer lotes. O ODM é um aplicativo local para Windows, feito em Python, com interface em português.
 
 **Versão de desenvolvimento: 2.2.0a1.** Esta etapa acrescenta um catálogo em disco, leitura retomável e consultas paginadas. A versão 2.1 foi preservada como referência. A 2.2 ainda não é uma release de produção nem uma garantia de desempenho em qualquer acervo.
